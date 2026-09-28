@@ -216,3 +216,17 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ---- ACE project artifacts ----
+*.pth
+*.pt
+*.ckpt
+*.pkl
+outputs*/
+checkpoints/
+logs/
+data/
+PACS/
+DomainNet/
+OfficeHomeDataset_*/
+rvl-cdip-ood/

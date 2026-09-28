@@ -1,0 +1,15 @@
+torch>=2.0
+torchvision>=0.15
+timm>=0.9
+numpy
+scipy
+scikit-learn
+networkx
+pyvis
+matplotlib
+seaborn
+tqdm
+Pillow
+pot            # Python Optimal Transport (EMD in analysis/domain_similarity.py)
+# CLIP backbone (circuits/circuit_clip.py):
+# pip install git+https://github.com/openai/CLIP.git
