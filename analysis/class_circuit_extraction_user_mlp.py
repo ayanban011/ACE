@@ -26,10 +26,10 @@ def _collect_class_stats_with_hooks(model: nn.Module,
                                     dataloader,
                                     num_classes: int,
                                     device: str = "cpu"):
-    \"\"\"
+    """
     Collect class-wise E[|x|], P(a>0), E[ReLU(a)] using a forward hook on fc1 to capture pre-activations a.
     Assumes dataloader yields (x, y) with x: (N, 3, 28, 28) and y in [0..num_classes-1].
-    \"\"\"
+    """
     model.eval().to(device)
 
     # To capture pre-activations of fc1
@@ -103,10 +103,10 @@ def build_class_circuits_for_user_mlp(model: nn.Module,
                                       topk_in_per_h: int = 20,
                                       topk_h_to_out: int = 50,
                                       use_abs: bool = True):
-    \"\"\"
+    """
     Builds a NetworkX DiGraph per class for the provided MLP.
     Returns: dict {class_id: nx.DiGraph}
-    \"\"\"
+    """
     W1 = model.fc1.weight.detach().cpu().numpy()  # (H, D)
     b1 = model.fc1.bias.detach().cpu().numpy()    # (H,)
     W2 = model.fc2.weight.detach().cpu().numpy()  # (C, H)
@@ -178,10 +178,10 @@ def extract_and_save_circuits(model: nn.Module,
                               topk_in_per_h: int = 20,
                               topk_h_to_out: int = 50,
                               save_path: str = "colored_mnist_class_circuits.npy"):
-    \"\"\"
+    """
     One-call pipeline: collect stats -> build graphs -> save .npy
     Returns (save_path, stats_dict)
-    \"\"\"
+    """
     stats = _collect_class_stats_with_hooks(model, dataloader, num_classes, device=device)
     circuits = build_class_circuits_for_user_mlp(
         model, stats,
