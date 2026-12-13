@@ -114,14 +114,15 @@ Circuits are saved as pickled `networkx` graphs and can be rendered as interacti
 
 ## Citation
 
-A paper is in preparation. Until then, please cite this repository:
-
 ```bibtex
-@misc{banerjee2026ace,
-  author       = {Banerjee, Ayan},
-  title        = {ACE: Can Circuit Alignment Predict OOD Generalization?},
-  year         = {2026},
-  howpublished = {\url{https://github.com/ayanban011/ACE}}
+@misc{banerjee2026circuitalignmentpredictood,
+      title={Can Circuit Alignment Predict OOD Generalization?}, 
+      author={Ayan Banerjee and Abhra Chaudhuri and Josep Llados and Umapada Pal and Anjan Dutta},
+      year={2026},
+      eprint={2609.31996},
+      archivePrefix={arXiv},
+      primaryClass={cs.LG},
+      url={https://arxiv.org/abs/2609.31996}, 
 }
 ```
 
