@@ -7,6 +7,9 @@ import torch.optim as optim
 from torchvision import datasets, transforms, models
 from torch.utils.data import DataLoader, random_split
 import networkx as nx
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from eap_ig import EAPIGTracer, adapter_layers, torchvision_vit_head_layers  # EAP-IG
 from pyvis.network import Network
 
 # -----------------------------
@@ -17,6 +20,8 @@ BATCH_SIZE = 64
 NUM_CLASSES = 345
 EPOCHS = 10000
 TOPK = 5   # important neurons per layer
+IG_STEPS = 5       # integrated-gradient steps for node scores (EAP-IG)
+EDGE_IG_STEPS = 1  # IG steps for edges (1 = plain attribution patching)
 PATIENCE = 30
 SAVE_DIR = "./outputs_domainnet"
 os.makedirs(SAVE_DIR, exist_ok=True)
@@ -244,7 +249,24 @@ class CircuitTracer:
         h.remove()
         return out, cache
 
-    def compute(self, loader, max_batches=1):
+    def compute(self, loader, max_batches=1, method="eap-ig"):
+        """Class-specific circuits via EAP-IG (see circuits/eap_ig.py).
+
+        Nodes: "{layer}_mlp_{d}" (adapter output dims at the CLS token, all dims
+        scored instead of a random subset) and "{layer}_head_{h}" (attention
+        heads). Edges link consecutive layers of the same node type. Output is
+        {cls: nx.DiGraph} as before. method="exact" runs true patching.
+        """
+        layers = (adapter_layers(self.model, kind="channel", positions="cls")
+                  + torchvision_vit_head_layers(self.model.vit.encoder.layers))
+        tracer = EAPIGTracer(self.model, layers, top_k=TOPK, ig_steps=IG_STEPS,
+                             edge_ig_steps=EDGE_IG_STEPS, edge_threshold=1e-4, device=DEVICE)
+        cs = tracer.extract(loader, NUM_CLASSES, max_batches=max_batches + 1, method=method)
+        self.last_circuit_set = cs
+        return cs.to_networkx()
+
+    def compute_legacy(self, loader, max_batches=1):
+        """Original patching loop (slow), kept for reproducibility."""
         circuits = {}
 
         for i,(x,y) in enumerate(loader):

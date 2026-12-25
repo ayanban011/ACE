@@ -230,3 +230,7 @@ PACS/
 DomainNet/
 OfficeHomeDataset_*/
 rvl-cdip-ood/
+
+# TPAMI experiment outputs
+outputs_tpami*/
+__pycache__/

@@ -8,6 +8,9 @@ from torchvision import datasets, transforms, models
 from torch.utils.data import DataLoader, random_split
 import networkx as nx
 from pyvis.network import Network
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from eap_ig import EAPIGTracer, adapter_layers  # EAP-IG circuit extraction
 
 # -----------------------------
 # CONFIG
@@ -17,6 +20,8 @@ BATCH_SIZE = 256
 NUM_CLASSES = 65
 EPOCHS = 10000
 TOPK = 5   # important neurons per layer
+IG_STEPS = 1       # IG steps for node scores; 1 matched exact patching best for channel nodes (tests/validate_eap_ig.py)
+EDGE_IG_STEPS = 1  # IG steps for edges (1 = plain attribution patching)
 PATIENCE = 30
 SAVE_DIR = "./outputs_officehome"
 os.makedirs(SAVE_DIR, exist_ok=True)
@@ -226,7 +231,23 @@ class AdapterCircuitTracer:
     
     
 
-    def compute_circuits(self, loader, max_batches=3):
+    def compute_circuits(self, loader, max_batches=3, method="eap-ig"):
+        """Class-specific circuits via EAP-IG (see circuits/eap_ig.py).
+
+        Same output as before: {cls: nx.DiGraph}, nodes "{layer}_ch{c}" with
+        ``importance`` and ``layer``, edges with ``weight``. ``max_batches`` keeps
+        its old meaning (batches 0..max_batches are used). method="exact" runs
+        true zero-ablation patching through the same code path.
+        """
+        tracer = EAPIGTracer(self.model, adapter_layers(self.model, kind="channel"),
+                             top_k=TOPK, ig_steps=IG_STEPS, edge_ig_steps=EDGE_IG_STEPS,
+                             edge_threshold=0.001, device=DEVICE)
+        cs = tracer.extract(loader, NUM_CLASSES, max_batches=max_batches + 1, method=method)
+        self.last_circuit_set = cs  # full score matrices, for analyses
+        return cs.to_networkx()
+
+    def compute_circuits_legacy(self, loader, max_batches=3):
+        """Original per-channel patching loop (slow), kept for reproducibility."""
         circuits = {}
 
         for i,(x,y) in enumerate(loader):

@@ -281,6 +281,7 @@ class AdapterWrappedModel(nn.Module):
         bottleneck_ratio: int = 4,
         num_adapter_layers: int = 4,
         dropout_rate: float = 0.0,
+        pretrained: bool = True,
     ):
         super().__init__()
         self.arch = arch
@@ -288,7 +289,7 @@ class AdapterWrappedModel(nn.Module):
 
         # ---- Build backbone (frozen) ----
         if arch == "resnet18":
-            backbone = resnet18(weights=ResNet18_Weights.DEFAULT)
+            backbone = resnet18(weights=ResNet18_Weights.DEFAULT if pretrained else None)
             self.feat_dim = 512
             # Extract layer groups for adapter insertion
             self.backbone_blocks = nn.ModuleList([
@@ -303,7 +304,7 @@ class AdapterWrappedModel(nn.Module):
             adapter_dims = [64, 64, 128, 256, 512]
 
         elif arch == "resnet50":
-            backbone = resnet50(weights=ResNet50_Weights.DEFAULT)
+            backbone = resnet50(weights=ResNet50_Weights.DEFAULT if pretrained else None)
             self.feat_dim = 2048
             self.backbone_blocks = nn.ModuleList([
                 nn.Sequential(backbone.conv1, backbone.bn1, backbone.relu, backbone.maxpool),
@@ -316,10 +317,48 @@ class AdapterWrappedModel(nn.Module):
             self._arch_type = "cnn"
             adapter_dims = [64, 256, 512, 1024, 2048]
 
+        elif arch == "mobilenet_v2":
+            from torchvision.models import mobilenet_v2, MobileNet_V2_Weights
+            backbone = mobilenet_v2(weights=MobileNet_V2_Weights.DEFAULT if pretrained else None)
+            f = backbone.features
+            self.feat_dim = 1280
+            # stage boundaries of torchvision MobileNetV2 (output channels 16, 24, 32, 96, 1280)
+            self.backbone_blocks = nn.ModuleList([
+                nn.Sequential(*f[0:2]), nn.Sequential(*f[2:4]), nn.Sequential(*f[4:7]),
+                nn.Sequential(*f[7:14]), nn.Sequential(*f[14:19]),
+            ])
+            self.pool = nn.AdaptiveAvgPool2d(1)
+            self._arch_type = "cnn"
+            adapter_dims = [16, 24, 32, 96, 1280]
+
+        elif arch in ("vit_base", "vit_tiny"):
+            try:
+                import timm
+            except ImportError:
+                raise ImportError("Install timm: pip install timm")
+            name = "vit_base_patch16_224" if arch == "vit_base" else "vit_tiny_patch16_224"
+            backbone = timm.create_model(name, pretrained=pretrained)
+            self.feat_dim = backbone.embed_dim
+            self.backbone_blocks = nn.ModuleList()
+            blocks = list(backbone.blocks)
+            n = len(blocks)
+            group_size = max(1, n // num_adapter_layers)
+            for start in range(0, n, group_size):
+                end = min(start + group_size, n)
+                self.backbone_blocks.append(nn.Sequential(*blocks[start:end]))
+            self.patch_embed = backbone.patch_embed
+            self.cls_token = backbone.cls_token
+            self.pos_embed = backbone.pos_embed
+            self.pos_drop = backbone.pos_drop
+            self.norm = backbone.norm
+            self.pool = None
+            self._arch_type = "vit"
+            adapter_dims = [self.feat_dim] * len(self.backbone_blocks)
+
         elif arch == "vit_small":
             try:
                 import timm
-                backbone = timm.create_model("vit_small_patch16_224", pretrained=True)
+                backbone = timm.create_model("vit_small_patch16_224", pretrained=pretrained)
             except ImportError:
                 raise ImportError("Install timm: pip install timm")
             self.feat_dim = 384
@@ -343,7 +382,7 @@ class AdapterWrappedModel(nn.Module):
         elif arch == "mlp_mixer":
             try:
                 import timm
-                backbone = timm.create_model("mixer_b16_224", pretrained=True)
+                backbone = timm.create_model("mixer_b16_224", pretrained=pretrained)
             except ImportError:
                 raise ImportError("Install timm: pip install timm")
             self.feat_dim = 768
@@ -744,8 +783,89 @@ def evaluate_ood(
 # ============================================================
 
 
-@torch.no_grad()
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "circuits"))
+from eap_ig import EAPIGTracer, NodeLayer, adapter_layers  # noqa: E402
+
+
+def ace_node_layers(model: "AdapterWrappedModel") -> List[NodeLayer]:
+    """ACE nodes: adapter bottleneck neurons, plus attention heads for ViTs.
+
+    Bottleneck neuron j of an adapter is ablated by zeroing its post-ReLU
+    activation, which equals zeroing column j of ``adapter.up`` (the legacy
+    procedure). Heads are ablated at the input of ``attn.proj``, which equals
+    zeroing the head's Q/K/V rows (the legacy procedure)."""
+    layers = adapter_layers(model, kind="hidden")
+    if getattr(model, "_arch_type", None) == "vit":
+        for idx in model.adapter_indices:
+            for bj, blk in enumerate(model.backbone_blocks[idx]):
+                if hasattr(blk, "attn") and hasattr(blk.attn, "proj"):
+                    layers.append(NodeLayer(
+                        name=f"attn{idx}.{bj}", module=blk.attn.proj, kind="head", hook="input",
+                        n_heads=blk.attn.num_heads, node_fmt=f"{idx}.{bj}" + "_head_{unit}"))
+    return layers
+
+
 def extract_circuits_ace(
+    model: "AdapterWrappedModel",
+    domain_data: DataLoader,
+    num_classes: int = NUM_CLASSES,
+    top_k: int = 5,
+    edge_threshold: float = 1e-4,
+    num_samples_per_class: int = 64,
+    device=DEVICE,
+    method: str = "eap-ig",
+    ig_steps: int = 5,
+    edge_ig_steps: int = 1,
+    edge_mode: str = "causal",
+    return_circuit_set: bool = False,
+):
+    """
+    Extract class-specific circuits with ACE, scored by EAP-IG.
+
+    Same output format as before (list of c dicts with 'nodes', 'edges',
+    'importance'), so all downstream CAS code is unchanged.
+
+    Differences from extract_circuits_ace_legacy (kept below for
+    reproducibility of the conference numbers):
+      * node importance is estimated with EAP-IG in a few forward/backward
+        passes instead of one forward pass per neuron and class
+        (method="exact" gives true zero-ablation patching);
+      * attention heads form their own node layers (top-k each) instead of
+        competing with adapter neurons for the same top-k;
+      * edge_mode="causal" (default) gives each edge the estimated effect of
+        ablating the source unit on the target unit's mean activation.
+        edge_mode="product" reproduces the legacy proxy (importance product).
+    """
+    model.eval()
+    model = model.to(device)
+    tracer = EAPIGTracer(model, ace_node_layers(model), top_k=top_k, ig_steps=ig_steps,
+                         edge_ig_steps=edge_ig_steps, edge_threshold=edge_threshold, device=device)
+    with torch.enable_grad():
+        cs = tracer.extract(domain_data, num_classes, samples_per_class=num_samples_per_class,
+                            method=method, compute_edges=(edge_mode == "causal"))
+    circuits = cs.to_ace_dicts(num_classes)
+
+    if edge_mode == "product":
+        hidden = [n for n in cs.layer_names if cs.kind[n] == "hidden"]
+        for c, circ in enumerate(circuits):
+            if not circ["nodes"]:
+                continue
+            for l1, l2 in zip(hidden[:-1], hidden[1:]):
+                for u1 in cs.top[l1][c].tolist():
+                    for u2 in cs.top[l2][c].tolist():
+                        w = float(cs.scores[l1][c, u1] * cs.scores[l2][c, u2])
+                        if abs(w) > edge_threshold:
+                            circ["edges"].append({"source": (int(l1), "mlp", int(u1)),
+                                                  "target": (int(l2), "mlp", int(u2)),
+                                                  "weight": w})
+    elif edge_mode != "causal":
+        raise ValueError(f"edge_mode must be 'causal' or 'product', got {edge_mode}")
+
+    return (circuits, cs) if return_circuit_set else circuits
+
+
+@torch.no_grad()
+def extract_circuits_ace_legacy(
     model: AdapterWrappedModel,
     domain_data: DataLoader,
     num_classes: int = NUM_CLASSES,
