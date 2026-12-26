@@ -12,7 +12,11 @@ Run from the repository root:
 pip install -r requirements.txt
 python -m experiments.a1_reinit_vs_domain --synthetic          # 2-minute CPU smoke test
 python -m experiments.a1_reinit_vs_domain --data_root /data --dataset PACS --target sketch \
-    --archs resnet50 mobilenet_v2 vit_base --objectives erm coral --seeds 0 1 2 3 4
+    --seeds 0 1 2 3 4                      # all 7 architectures x erm, irm, coral, dann
+
+# a subset:
+python -m experiments.a1_reinit_vs_domain --data_root /data --dataset PACS --target sketch \
+    --archs swin_tiny dinov2_base clip_base --objectives irm dann --seeds 0 1 2 3 4
 ```
 
 Data layout: `<data_root>/<dataset>/<domain>/<class>/*.jpg`
@@ -37,6 +41,22 @@ Data layout: `<data_root>/<dataset>/<domain>/<class>/*.jpg`
 | `experiments/common/stats.py` | seed-level bootstrap CIs, paired sign-flip tests, Holm correction |
 | `experiments/common/report.py` | Markdown tables and matrices in the paper's layout |
 | `tests/validate_eap_ig.py` | EAP-IG vs exact patching (agreement and speed) |
+
+## Architectures and objectives
+
+| `--archs` | Backbone (frozen unless noted) | Adapter nodes | Head nodes |
+| --- | --- | --- | --- |
+| `mlp` | 4×512 fully-connected net on 3×32×32 input, trained from scratch (`--lr_mlp`) | yes | – |
+| `resnet50` | torchvision ResNet-50, ImageNet | yes | – |
+| `mobilenet_v2` | torchvision MobileNetV2, ImageNet | yes | – |
+| `vit_base` | timm ViT-B/16, ImageNet | yes | yes |
+| `swin_tiny` | timm Swin-T, ImageNet-1k (= torchvision swin_t) | yes | yes |
+| `dinov2_base` | timm ViT-B/14 DINOv2 (= torch.hub dinov2_vitb14), 224 px | yes | yes |
+| `clip_base` | timm ViT-B/16 OpenAI CLIP image tower (inputs re-normalised to CLIP statistics) | yes | yes |
+
+`--objectives`: `erm`, `irm` (IRMv1, penalty 1.0), `coral`, `dann`. CORAL and DANN
+now act on the penultimate features *with* gradient; before this change both
+used detached features, so their penalties never reached the adapters.
 
 ## Seeds
 

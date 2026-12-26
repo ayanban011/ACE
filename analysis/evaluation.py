@@ -41,6 +41,7 @@ PACS_CLASSES = ["dog", "elephant", "giraffe", "guitar", "horse", "house", "perso
 NUM_CLASSES = len(PACS_CLASSES)
 
 ARCHITECTURES = ["resnet18", "resnet50", "vit_small", "mlp_mixer"]
+# TPAMI pool: "mlp", "resnet50", "mobilenet_v2", "vit_base", "swin_tiny", "dinov2_base", "clip_base"
 OBJECTIVES = ["erm", "irm", "coral", "dann"]
 REGULARIZATIONS = ["none", "dropout", "weight_decay"]
 
@@ -398,12 +399,66 @@ class AdapterWrappedModel(nn.Module):
             self.pool = None
             self._arch_type = "mixer"
             adapter_dims = [768] * len(self.backbone_blocks)
+
+        elif arch == "swin_tiny":
+            # Swin-T, ImageNet-1k weights (same model as torchvision swin_t used in circuits/circuit_swin.py)
+            import timm
+            backbone = timm.create_model("swin_tiny_patch4_window7_224.ms_in1k", pretrained=pretrained)
+            self.feat_dim = backbone.num_features
+            self.backbone_blocks = nn.ModuleList(list(backbone.layers))   # 4 stages, NHWC tensors
+            self.patch_embed = backbone.patch_embed
+            self.norm = backbone.norm
+            self.pool = None
+            self._arch_type = "swin"
+            adapter_dims = [fi["num_chs"] for fi in backbone.feature_info]   # 96, 192, 384, 768
+
+        elif arch in ("dinov2_base", "clip_base"):
+            # DINOv2 ViT-B/14 (same weights as torch.hub dinov2_vitb14) and OpenAI CLIP ViT-B/16
+            # image tower, both as timm VisionTransformers so heads/adapters work as for ViT-B.
+            import timm
+            name = {"dinov2_base": "vit_base_patch14_dinov2.lvd142m",
+                    "clip_base": "vit_base_patch16_clip_224.openai"}[arch]
+            kw = {"img_size": 224} if arch == "dinov2_base" else {}
+            backbone = timm.create_model(name, pretrained=pretrained, **kw)
+            self.vit_backbone = backbone          # uses its own _pos_embed / norm_pre / norm
+            self.feat_dim = backbone.embed_dim
+            blocks = list(backbone.blocks)
+            group_size = max(1, len(blocks) // num_adapter_layers)
+            self.backbone_blocks = nn.ModuleList(
+                [nn.Sequential(*blocks[i:i + group_size]) for i in range(0, len(blocks), group_size)])
+            self.pool = None
+            self._arch_type = "vit"
+            adapter_dims = [self.feat_dim] * len(self.backbone_blocks)
+            if arch == "clip_base":
+                # inputs arrive ImageNet-normalised; CLIP expects its own statistics
+                self.register_buffer("_in_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+                self.register_buffer("_in_std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+                self.register_buffer("_clip_mean", torch.tensor([0.48145466, 0.4578275, 0.40821073]).view(1, 3, 1, 1))
+                self.register_buffer("_clip_std", torch.tensor([0.26862954, 0.26130258, 0.27577711]).view(1, 3, 1, 1))
+
+        elif arch == "mlp":
+            # Fully-connected network trained from scratch (no pretrained MLP exists):
+            # image pooled to 3x32x32, flattened, 4 hidden blocks of width 512.
+            # Unlike the other backbones it is trained together with adapters and head.
+            width = 512
+            self.mlp_in = nn.Sequential(nn.AdaptiveAvgPool2d(32), nn.Flatten())
+            dims = [3 * 32 * 32] + [width] * 4
+            self.backbone_blocks = nn.ModuleList(
+                [nn.Sequential(nn.Linear(dims[i], dims[i + 1]), nn.ReLU()) for i in range(4)])
+            self.feat_dim = width
+            self.pool = None
+            self._arch_type = "mlp"
+            adapter_dims = [width] * 4
         else:
             raise ValueError(f"Unknown architecture: {arch}")
 
-        # Freeze backbone
+        # Freeze backbone (the from-scratch MLP is trained end-to-end)
+        self._train_backbone = self._arch_type == "mlp"
         for block in self.backbone_blocks:
             for p in block.parameters():
+                p.requires_grad = self._train_backbone
+        if hasattr(self, "vit_backbone"):
+            for p in self.vit_backbone.parameters():
                 p.requires_grad = False
         if hasattr(self, "patch_embed"):
             for p in self.patch_embed.parameters():
@@ -447,6 +502,19 @@ class AdapterWrappedModel(nn.Module):
                 self._intermediates[i] = z.detach()
             z = self.pool(z).flatten(1)
 
+        elif self._arch_type == "vit" and hasattr(self, "vit_backbone"):
+            vb = self.vit_backbone
+            if hasattr(self, "_clip_mean"):
+                x = (x * self._in_std + self._in_mean - self._clip_mean) / self._clip_std
+            z = vb.norm_pre(vb.patch_drop(vb._pos_embed(vb.patch_embed(x))))
+            for i, block in enumerate(self.backbone_blocks):
+                z = block(z)
+                if str(i) in self.adapters:
+                    z = self.adapters[str(i)](z)
+                self._intermediates[i] = z.detach()
+            z = vb.norm(z)
+            z = z[:, 0]  # CLS token
+
         elif self._arch_type == "vit":
             z = self.patch_embed(x)
             cls_tokens = self.cls_token.expand(z.shape[0], -1, -1)
@@ -471,6 +539,25 @@ class AdapterWrappedModel(nn.Module):
             z = self.norm(z)
             z = z.mean(dim=1)  # Global average pool over patches
 
+        elif self._arch_type == "swin":
+            z = self.patch_embed(x)                     # (B, H, W, C)
+            for i, block in enumerate(self.backbone_blocks):
+                z = block(z)
+                if str(i) in self.adapters:
+                    z = self.adapters[str(i)](z)        # adapter acts on the channel (last) dim
+                self._intermediates[i] = z.detach()
+            z = self.norm(z).mean(dim=(1, 2))
+
+        elif self._arch_type == "mlp":
+            z = self.mlp_in(x)
+            for i, block in enumerate(self.backbone_blocks):
+                z = block(z)
+                if str(i) in self.adapters:
+                    z = self.adapters[str(i)](z)
+                self._intermediates[i] = z.detach()
+
+        # Penultimate features WITH gradient, used by CORAL and DANN
+        self._features = z
         logits = self.head(z)
         return logits
 
@@ -480,6 +567,9 @@ class AdapterWrappedModel(nn.Module):
         for adapter in self.adapters.values():
             params.extend(adapter.parameters())
         params.extend(self.head.parameters())
+        if getattr(self, "_train_backbone", False):
+            for block in self.backbone_blocks:
+                params.extend(block.parameters())
         return params
 
 
@@ -689,32 +779,18 @@ def train_learner(
                 loss = irm_loss(logits, y, domain_labels=d, penalty_weight=1.0)
 
             elif objective == "coral":
-                # Extract features from penultimate layer
-                with torch.no_grad():
-                    # Re-forward to get features (use last intermediate)
-                    last_idx = max(model._intermediates.keys())
-                    feats = model._intermediates[last_idx]
-                    if feats.dim() == 4:  # CNN: (B, C, H, W) -> (B, C)
-                        feats = F.adaptive_avg_pool2d(feats, 1).flatten(1)
-                    elif feats.dim() == 3:  # Transformer: (B, T, D) -> (B, D)
-                        feats = feats[:, 0]  # CLS token or mean
-
-                # Detach and re-enable grad for CORAL penalty
-                feats_for_coral = feats.detach().requires_grad_(True)
-                loss = coral_loss(logits, y, feats_for_coral, d, penalty_weight=1.0)
+                # Penultimate features with gradient: the CORAL penalty must reach the
+                # adapters. (The previous version used detached intermediates, so the
+                # penalty had no effect on training and CORAL reduced to ERM.)
+                loss = coral_loss(logits, y, model._features, d, penalty_weight=1.0)
 
             elif objective == "dann":
                 ce_loss = F.cross_entropy(logits, y)
 
-                # Domain discrimination on reversed features
-                last_idx = max(model._intermediates.keys())
-                feats = model._intermediates[last_idx]
-                if feats.dim() == 4:
-                    feats = F.adaptive_avg_pool2d(feats, 1).flatten(1)
-                elif feats.dim() == 3:
-                    feats = feats[:, 0]
-
-                rev_feats = grad_rev(feats)
+                # Domain discrimination on reversed penultimate features (with gradient,
+                # so the reversed gradient reaches the adapters; the previous version used
+                # detached intermediates and only the discriminator was trained).
+                rev_feats = grad_rev(model._features)
                 domain_logits = disc(rev_feats)
                 disc_loss = F.cross_entropy(domain_logits, d)
 
@@ -795,9 +871,11 @@ def ace_node_layers(model: "AdapterWrappedModel") -> List[NodeLayer]:
     procedure). Heads are ablated at the input of ``attn.proj``, which equals
     zeroing the head's Q/K/V rows (the legacy procedure)."""
     layers = adapter_layers(model, kind="hidden")
-    if getattr(model, "_arch_type", None) == "vit":
+    if getattr(model, "_arch_type", None) in ("vit", "swin"):
         for idx in model.adapter_indices:
-            for bj, blk in enumerate(model.backbone_blocks[idx]):
+            group = model.backbone_blocks[idx]
+            group = group.blocks if hasattr(group, "blocks") else group   # Swin stage
+            for bj, blk in enumerate(group):
                 if hasattr(blk, "attn") and hasattr(blk.attn, "proj"):
                     layers.append(NodeLayer(
                         name=f"attn{idx}.{bj}", module=blk.attn.proj, kind="head", hook="input",

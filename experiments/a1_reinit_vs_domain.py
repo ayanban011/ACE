@@ -23,8 +23,8 @@ A PNG of Figure A1 and a JSON of all pair-level values are saved as well.
 
 Example:
     python -m experiments.a1_reinit_vs_domain --data_root /data --dataset PACS \
-        --target sketch --archs resnet50 mobilenet_v2 vit_base \
-        --objectives erm coral --seeds 0 1 2 3 4 --kernels wl rw
+        --target sketch --seeds 0 1 2 3 4 --kernels wl rw
+    # (defaults: all 7 architectures x erm, irm, coral, dann)
 
     # offline smoke test (tiny random backbone, synthetic domains, CPU):
     python -m experiments.a1_reinit_vs_domain --synthetic
@@ -53,11 +53,13 @@ def parse():
     p.add_argument("--data_root", default=None)
     p.add_argument("--dataset", default="PACS", choices=list(DATASETS))
     p.add_argument("--target", default=None, help="held-out domain (default: last domain)")
-    p.add_argument("--archs", nargs="+", default=["resnet50", "mobilenet_v2", "vit_base"])
-    p.add_argument("--objectives", nargs="+", default=["erm", "coral"])
+    p.add_argument("--archs", nargs="+", default=["mlp", "resnet50", "mobilenet_v2", "vit_base",
+                                                 "swin_tiny", "dinov2_base", "clip_base"])
+    p.add_argument("--objectives", nargs="+", default=["erm", "irm", "coral", "dann"])
     p.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2, 3, 4])
     p.add_argument("--epochs", type=int, default=30)
-    p.add_argument("--lr", type=float, default=5e-5)
+    p.add_argument("--lr", type=float, default=5e-5, help="adapters + head of pretrained backbones")
+    p.add_argument("--lr_mlp", type=float, default=1e-3, help="the MLP is trained from scratch")
     p.add_argument("--batch_size", type=int, default=32)
     p.add_argument("--max_train_per_domain", type=int, default=None)
     p.add_argument("--top_k", type=int, default=5)
@@ -90,7 +92,8 @@ def collect(args, data):
     for arch, obj, seed in itertools.product(args.archs, args.objectives, args.seeds):
         run = Run(args.out_dir, args.dataset, args.target, arch, obj, "none",
                   s_init=seed, s_data=seed, pretrained=not args.synthetic)
-        run.train_or_load(data, args.epochs, args.lr, args.device)
+        lr = args.lr_mlp if arch == "mlp" else args.lr
+        run.train_or_load(data, args.epochs, lr, args.device)
         circ = run.circuits(data, args.device, s_ace=args.s_ace, top_k=args.top_k,
                             samples_per_class=args.samples_per_class, ig_steps=args.ig_steps)
         families[(arch, obj)][seed] = {d: ace for d, (ace, _) in circ.items()}

@@ -697,8 +697,10 @@ def adapter_layers(model: nn.Module, kind: str = "channel", positions: str = "al
         if names is not None and name not in names:
             continue
         if kind == "hidden":
+            # MLPAdapter applies Linear layers to the last dim, so hidden units are
+            # always on the last axis (also for channels-last 4-D tensors, e.g. Swin)
             layers.append(NodeLayer(name=name, module=_first_relu(ad), kind="hidden",
-                                    positions=positions, node_fmt="{layer}_hid{unit}"))
+                                    unit_axis=-1, positions=positions, node_fmt="{layer}_hid{unit}"))
         elif kind == "channel":
             fmt = "{layer}_mlp_{unit}" if positions == "cls" else "{layer}_ch{unit}"
             layers.append(NodeLayer(name=name, module=ad, kind="channel",
